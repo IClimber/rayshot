@@ -5,7 +5,7 @@ use image::{GrayImage, RgbaImage};
 
 const UPSCALE_STEPS: [(u32, u32); 2] = [(1000, 3), (1600, 2)];
 const PREVIEW_CHARS: usize = 60;
-const PREFERRED: [&str; 2] = ["eng", "rus"];
+const PREFERRED: [&str; 3] = ["eng", "ukr", "rus"];
 const TESSERACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn owned_scratch(path: &Path, scratch: &Path) -> bool {
@@ -97,7 +97,7 @@ enum Recognized {
     NoLanguage,
 }
 
-const INSTALL_HINT: &str = "Copying text needs tesseract and its language data: tesseract-data-eng and tesseract-data-rus on Arch, tesseract-ocr and tesseract-ocr-rus on Debian and Ubuntu, tesseract and tesseract-langpack-rus on Fedora.";
+const INSTALL_HINT: &str = "Copying text needs tesseract and data for each language, for example eng, ukr or rus: tesseract and tesseract-data-ukr on Arch, tesseract-ocr and tesseract-ocr-ukr on Debian and Ubuntu, tesseract and tesseract-langpack-ukr on Fedora.";
 
 fn recognize(png: &Path) -> Result<Recognized> {
     let list = match std::process::Command::new("tesseract")
@@ -320,6 +320,14 @@ mod tests {
 
     const LIST: &str =
         "List of available languages in \"/usr/share/tessdata/\" (3):\nrus\nosd\neng\n";
+
+    #[test]
+    fn ukrainian_is_read_next_to_the_other_languages() {
+        let installed = |langs: &str| languages(&format!("List of available languages:\n{langs}"));
+        assert_eq!(installed("eng\nosd\nukr\n").as_deref(), Some("eng+ukr"));
+        assert_eq!(installed("eng\nrus\nukr\n").as_deref(), Some("eng+ukr+rus"));
+        assert_eq!(installed("ukr\n").as_deref(), Some("ukr"));
+    }
 
     #[test]
     fn english_and_russian_are_used_when_installed() {
