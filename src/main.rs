@@ -94,6 +94,7 @@ fn main() -> Result<()> {
         }
         Some("serve") => {
             live::skip_core_dumps();
+            live::exit_on_panic();
             export::cleanup_old(&export::scratch_dir(), export::SCRATCH_MAX_AGE);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -111,6 +112,7 @@ fn main() -> Result<()> {
             };
             let (width, height) = (dim(3)?, dim(4)?);
             live::skip_core_dumps();
+            live::exit_on_panic();
             export::cleanup_old(&export::scratch_dir(), export::SCRATCH_MAX_AGE);
             let mut monitors = Vec::new();
             if std::env::args().nth(5).as_deref() == Some("--protocol") {

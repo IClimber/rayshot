@@ -14,6 +14,8 @@ import {MAX_FAILURES, respawnDelay, shouldRespawn} from './backoff.js';
 import {PROTOCOL_VERSION, defaultSeat, monitorManager, persistentNotice, readyVersion, resolveBin, unredirect} from './compat.js';
 import {frameHeader} from './frame.js';
 import {frameMonitors, pickClickPoint} from './geometry.js';
+import {Grabber} from './grabber.js';
+import {HUNG_MS, Heartbeat, PING_INTERVAL_MS, STALLED_MS} from './heartbeat.js';
 
 const ARM_TIMEOUT_MS = 5000;
 const DRAG_WATCH_MS = 50;
@@ -23,6 +25,8 @@ const UPDATED_TEXT = 'rayshot was updated. Log out and back in to finish the upd
 const BINARY_OLD_TEXT = 'The rayshot program is older than its GNOME extension. Update rayshot.';
 const SPARE_FAILED_TEXT = 'rayshot keeps failing to prepare its overlay, so captures open slower. ' +
     'Run "rayshot warm off" and then "rayshot warm on" to try again.';
+const HUNG_TEXT = 'The rayshot editor stopped responding, so it was closed.';
+const CRASHED_TEXT = 'The rayshot editor crashed. Take the screenshot again.';
 const READY_TIMEOUT_MS = 10000;
 const STABLE_SERVER_MS = 10000;
 const WINDOWS_GONE_TIMEOUT_MS = 500;
@@ -60,7 +64,7 @@ function sweepFrames() {
     try {
         for (let info; (info = entries.next_file(null));) {
             const name = info.get_name();
-            if (/^frame-\d+\.(rsf|png)$/.test(name))
+            if (/^frame-\d+\.(rsf|raw|png)$/.test(name))
                 deleteQuietly(GLib.build_filenamev([frameDir(), name]));
         }
     } catch (e) {
@@ -129,6 +133,8 @@ export default class RayshotExtension extends Extension {
         this._settleId = 0;
         this._paintWait = null;
         this._session = 0;
+        this._grab = null;
+        this._grabber = new Grabber(GLib.build_filenamev([this.path, 'grab.js']), what => this._log(what));
         this._server = null;
         this._serverFailures = this._givenUp.failures;
         if (this._givenUp.notified)
@@ -182,6 +188,8 @@ export default class RayshotExtension extends Extension {
             deleteQuietly(this._overlay.framePath);
         this._overlay = null;
         this._unfreeze();
+        this._grabber.stop();
+        this._grabber = null;
         this._stopServer();
         for (const server of this._dying) {
             server.killId = removeSource(server.killId);
@@ -269,8 +277,12 @@ export default class RayshotExtension extends Extension {
     _syncServer(fresh = true) {
         if (!this._settings.get_boolean('warm-overlay')) {
             this._stopServer();
+            this._grabber.stop();
             this._log('warm overlay off');
-        } else if (!this._server && !this._respawnId) {
+            return;
+        }
+        this._grabber.start();
+        if (!this._server && !this._respawnId) {
             if (fresh) {
                 this._serverFailures = 0;
                 this._notified.delete('spare-failed');
@@ -410,7 +422,8 @@ export default class RayshotExtension extends Extension {
             }
             if (line === null)
                 return;
-            this._onCopyFailed(line);
+            if (!this._onCopyFailed(line) && this._overlay?.lines === lines)
+                this._onPong(this._overlay, line);
             this._readOneShot(lines);
         });
     }
@@ -432,8 +445,17 @@ export default class RayshotExtension extends Extension {
         });
     }
 
+    _onPong(overlay, line) {
+        const id = /^pong (\d+)$/.exec(line)?.[1];
+        if (id)
+            overlay?.heartbeat.answer(Number(id));
+        return id !== undefined;
+    }
+
     _onServerLine(server, line) {
         if (this._onCopyFailed(line))
+            return;
+        if (this._overlay?.server === server && this._onPong(this._overlay, line))
             return;
         if (this._server !== server)
             return;
@@ -464,7 +486,7 @@ export default class RayshotExtension extends Extension {
             this._settleOverlay(overlay);
         } else if (overlay.shown || !this._frozen) {
             console.log(`rayshot: session ${overlay.session} failed on the server`);
-            this._settleOverlay(overlay);
+            this._onOverlayGone(overlay, false);
         } else {
             console.log(`rayshot: session ${overlay.session} failed before showing, falling back`);
             this._retryOneShot(overlay);
@@ -510,8 +532,18 @@ export default class RayshotExtension extends Extension {
             if (!overlay.shown && !overlay.closed && !server.served && this._frozen)
                 this._retryOneShot(overlay);
             else
-                this._settleOverlay(overlay);
+                this._onOverlayGone(overlay, server.served);
         }
+    }
+
+    _onOverlayGone(overlay, finished) {
+        if (this._overlay !== overlay)
+            return;
+        if (overlay.shown && !overlay.closed && !finished) {
+            console.log('rayshot: the overlay crashed');
+            Main.notify('rayshot', CRASHED_TEXT);
+        }
+        this._settleOverlay(overlay);
     }
 
     _settleOverlay(overlay) {
@@ -542,6 +574,7 @@ export default class RayshotExtension extends Extension {
     }
 
     _releaseWindows(overlay) {
+        overlay.pingId = removeSource(overlay.pingId);
         overlay.settleId = removeSource(overlay.settleId);
         for (const [win, id] of overlay.windows)
             win.disconnect(id);
@@ -589,6 +622,10 @@ export default class RayshotExtension extends Extension {
 
     _capture() {
         if (this._busy) {
+            if (this._stalled()) {
+                this._closeHung();
+                return;
+            }
             const windows = [...this._overlay?.windows.keys() ?? []];
             if (this._overlay?.shown && windows.length > 0) {
                 windows.forEach(w => Main.activateWindow(w));
@@ -607,7 +644,15 @@ export default class RayshotExtension extends Extension {
         }
     }
 
+    _stalled() {
+        const overlay = this._overlay;
+        if (overlay?.shown)
+            return overlay.heartbeat.silentFor(STALLED_MS);
+        return this._frozen !== null && GLib.get_monotonic_time() - this._frozen.since > STALLED_MS * 1000;
+    }
+
     _abort() {
+        this._cancelPaintWait();
         this._unfreeze();
         this._busy = false;
     }
@@ -637,12 +682,63 @@ export default class RayshotExtension extends Extension {
         const texture = content.get_texture();
         this._freezeScreen(content, texture);
         this._trace(t0, `screen frozen ${texture.get_width()}x${texture.get_height()}`);
+        this._startGrab(texture, t0);
         this._closeShellChrome();
         global.stage.set_key_focus(this._frozen.actor);
         if (this._server?.ready)
             this._showOnServer(this._server, texture, t0);
         else
             this._afterNextPaint(() => this._launch(texture, t0));
+    }
+
+    _startGrab(texture, t0) {
+        if (!this._grabber.ready)
+            return;
+        const path = GLib.build_filenamev([frameDir(), `frame-${t0}.raw`]);
+        GLib.mkdir_with_parents(frameDir(), 0o700);
+        Gio.File.new_for_path(path).create(Gio.FileCreateFlags.PRIVATE, null).close(null);
+        const grab = {path, pending: true, size: null, sent: false, waiting: []};
+        this._grab = grab;
+        this._grabber.grab(global.stage, path, size => {
+            grab.pending = false;
+            if (size?.width === texture.get_width() && size.height === texture.get_height()) {
+                grab.size = size;
+                this._trace(t0, 'pixels grabbed');
+                this._deliverGrab();
+            } else {
+                if (size)
+                    console.log(`rayshot: grabbed ${size.width}x${size.height}, the freeze is ${texture.get_width()}x${texture.get_height()}`);
+                deleteQuietly(path);
+            }
+            grab.waiting.forEach(fn => fn());
+        });
+    }
+
+    _deliverGrab() {
+        const grab = this._grab;
+        const overlay = this._overlay;
+        if (!grab?.size || grab.sent || !overlay)
+            return;
+        grab.sent = true;
+        overlay.framePath = grab.path;
+        const line = `pixels ${overlay.session} ${grab.size.width} ${grab.size.height} ${grab.path}\n`;
+        try {
+            overlay.proc.get_stdin_pipe().write_all(new TextEncoder().encode(line), null);
+            overlay.hasPixels = true;
+        } catch (e) {
+            logError(e, 'rayshot: cannot hand the grabbed pixels to the overlay');
+        }
+    }
+
+    _dropGrab() {
+        const grab = this._grab;
+        if (!grab)
+            return;
+        this._grab = null;
+        if (grab.pending)
+            this._grabber.cancel();
+        if (!grab.sent)
+            deleteQuietly(grab.path);
     }
 
     _showOnServer(server, texture, t0) {
@@ -660,6 +756,8 @@ export default class RayshotExtension extends Extension {
             pixelIds: [],
             pixelPaintId: 0,
             framePath: null,
+            heartbeat: new Heartbeat(() => GLib.get_monotonic_time() / 1000),
+            pingId: 0,
         };
         try {
             const show = ['show', overlay.session, texture.get_width(), texture.get_height(),
@@ -674,6 +772,7 @@ export default class RayshotExtension extends Extension {
         server.showSent = true;
         this._trace(t0, `session ${overlay.session} sent to the server`);
         this._overlay = overlay;
+        this._deliverGrab();
         this._arm(t0);
     }
 
@@ -718,7 +817,15 @@ export default class RayshotExtension extends Extension {
         });
         St.Settings.get().inhibit_animations();
         unredirect(global.compositor, global.display, Meta, false);
-        const frozen = {actor, texture, clones: [], focusReleased: false};
+        const frozen = {actor, texture, clones: [], focusReleased: false, since: GLib.get_monotonic_time(), guardId: 0};
+        frozen.guardId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ARM_TIMEOUT_MS, () => {
+            if (this._overlay)
+                return GLib.SOURCE_CONTINUE;
+            frozen.guardId = 0;
+            console.log('rayshot: the screen is frozen without an overlay, unfreezing');
+            this._abort();
+            return GLib.SOURCE_REMOVE;
+        });
         frozen.focusId = global.stage.connect('notify::key-focus', () => {
             if (frozen.focusReleased && global.stage.get_key_focus() === actor)
                 global.stage.set_key_focus(null);
@@ -730,7 +837,7 @@ export default class RayshotExtension extends Extension {
         const freeze = this._frozen;
         const drag = freeze?.drag;
         const overlay = this._overlay;
-        if (!drag || !overlay?.shown || drag.forwardFailed)
+        if (!drag || !overlay?.shown || drag.forwardFailed || overlay.heartbeat.silentFor(STALLED_MS))
             return;
         const sx = freeze.texture.get_width() / global.stage.width;
         const sy = freeze.texture.get_height() / global.stage.height;
@@ -791,7 +898,6 @@ export default class RayshotExtension extends Extension {
         const overlay = this._overlay;
         if (!overlay) {
             this._log('capture cancelled before the overlay started');
-            this._cancelPaintWait();
             this._abort();
             return;
         }
@@ -800,6 +906,7 @@ export default class RayshotExtension extends Extension {
         try {
             overlay.proc.get_stdin_pipe().write_all(new TextEncoder().encode(line), null);
             this._log('capture cancelled before the overlay showed');
+            this._killAfterGrace(overlay);
         } catch (e) {
             logError(e, 'rayshot: cannot cancel the overlay');
             this._terminate(overlay);
@@ -811,6 +918,8 @@ export default class RayshotExtension extends Extension {
         if (!freeze)
             return;
         this._frozen = null;
+        freeze.guardId = removeSource(freeze.guardId);
+        this._dropGrab();
         global.stage.disconnect(freeze.focusId);
         if (freeze.drag)
             freeze.drag.watchId = removeSource(freeze.drag.watchId);
@@ -878,11 +987,13 @@ export default class RayshotExtension extends Extension {
             return;
         }
         this._trace(t0, 'one-shot overlay spawned');
-        this._readOneShot(new Gio.DataInputStream({base_stream: proc.get_stdout_pipe()}));
+        const lines = new Gio.DataInputStream({base_stream: proc.get_stdout_pipe()});
+        this._readOneShot(lines);
         const overlay = {
             proc,
             pid: Number(proc.get_identifier()),
             server: null,
+            lines,
             texture,
             t0,
             session: ++this._session,
@@ -893,15 +1004,19 @@ export default class RayshotExtension extends Extension {
             pixelIds: [],
             pixelPaintId: 0,
             framePath: null,
+            heartbeat: new Heartbeat(() => GLib.get_monotonic_time() / 1000),
+            pingId: 0,
         };
         this._overlay = overlay;
+        this._deliverGrab();
         this._arm(t0);
         proc.wait_async(null, () => {
-            if (proc.get_if_exited() && proc.get_exit_status() === PROTOCOL_MISMATCH_EXIT)
+            const status = proc.get_if_exited() ? proc.get_exit_status() : null;
+            if (status === PROTOCOL_MISMATCH_EXIT)
                 this._notifyOnce('mismatch', 'rayshot and its GNOME extension do not match. Update rayshot, then log out and back in.');
-            else if (proc.get_if_exited() && proc.get_exit_status() === TOO_LARGE_EXIT)
+            else if (status === TOO_LARGE_EXIT)
                 this._notifyTooLarge(texture);
-            this._settleOverlay(overlay);
+            this._onOverlayGone(overlay, status === 0);
         });
     }
 
@@ -1011,7 +1126,11 @@ export default class RayshotExtension extends Extension {
         if (overlay.killId)
             return;
         overlay.proc.send_signal(SIGTERM);
-        overlay.killId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, KILL_GRACE_MS, () => {
+        this._killAfterGrace(overlay);
+    }
+
+    _killAfterGrace(overlay) {
+        overlay.killId ||= GLib.timeout_add(GLib.PRIORITY_DEFAULT, KILL_GRACE_MS, () => {
             overlay.killId = 0;
             overlay.proc.force_exit();
             return GLib.SOURCE_REMOVE;
@@ -1055,27 +1174,71 @@ export default class RayshotExtension extends Extension {
         }
         const frameId = actor.connect('first-frame', () => {
             this._dropFrameWatch(actor);
-            if (overlay.cancelled)
-                return;
-            if (!this._showThroughFreeze(actor)) {
-                console.log('rayshot: no overlay surface to show over the freeze');
-                this._terminate(overlay);
-                return;
-            }
-            const first = !overlay.shown;
-            overlay.shown = true;
-            this._releaseKeyFocus();
-            Main.activateWindow(win);
-            this._breakGrab(win);
-            if (first) {
-                this._forwardDrag();
-                this._sendPixelsAfterPaint(overlay);
-            }
+            if (this._grab?.pending)
+                this._grab.waiting.push(() => this._reveal(overlay, win));
+            else
+                this._reveal(overlay, win);
         });
         const destroyId = actor.connect('destroy', () => {
             this._frameWatches = this._frameWatches.filter(([a]) => a !== actor);
         });
         this._frameWatches.push([actor, frameId, destroyId]);
+    }
+
+    _reveal(overlay, win) {
+        if (this._overlay !== overlay || overlay.cancelled || !overlay.windows.has(win))
+            return;
+        if (!this._showThroughFreeze(win.get_compositor_private())) {
+            console.log('rayshot: no overlay surface to show over the freeze');
+            this._terminate(overlay);
+            return;
+        }
+        const first = !overlay.shown;
+        overlay.shown = true;
+        if (first)
+            this._watchHeartbeat(overlay);
+        this._releaseKeyFocus();
+        Main.activateWindow(win);
+        this._breakGrab(win);
+        if (first) {
+            this._forwardDrag();
+            if (!overlay.hasPixels)
+                this._sendPixelsAfterPaint(overlay);
+        }
+    }
+
+    _watchHeartbeat(overlay) {
+        overlay.pingId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PING_INTERVAL_MS, () => {
+            if (overlay.heartbeat.silentFor(HUNG_MS)) {
+                overlay.pingId = 0;
+                this._closeHung();
+                return GLib.SOURCE_REMOVE;
+            }
+            const id = overlay.heartbeat.next();
+            try {
+                if (id !== null)
+                    overlay.proc.get_stdin_pipe().write_all(new TextEncoder().encode(`ping ${id}\n`), null);
+            } catch (e) {
+                overlay.pingId = 0;
+                logError(e, 'rayshot: cannot ping the overlay');
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _closeHung() {
+        console.log('rayshot: the overlay stopped responding, closing it');
+        const overlay = this._overlay;
+        if (overlay) {
+            overlay.pingId = removeSource(overlay.pingId);
+            overlay.closed = true;
+            overlay.proc.force_exit();
+            this._settleOverlay(overlay);
+        } else {
+            this._abort();
+        }
+        Main.notify('rayshot', HUNG_TEXT);
     }
 
     _keepOverlayFocused() {

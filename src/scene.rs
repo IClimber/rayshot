@@ -86,6 +86,13 @@ impl Tool {
         }
     }
 
+    pub fn hint(self) -> &'static str {
+        match self {
+            Tool::Blur => "Blur an area, with Shift by brush",
+            _ => self.label(),
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Tool::Select => "S",
@@ -142,6 +149,9 @@ pub enum Shape {
         points: Vec<egui::Pos2>,
         radius: f32,
     },
+    BlurArea {
+        rect: egui::Rect,
+    },
     Ellipse {
         rect: egui::Rect,
         color: egui::Color32,
@@ -161,19 +171,52 @@ pub const PIXEL_SAMPLE: f32 = 8.0;
 pub const BLUR_CELL: f32 = 3.0;
 pub const BLUR_BRUSH: f32 = 16.0;
 pub const BLUR_SAMPLE: f32 = 2.0;
-pub const BLUR_RADIUS: usize = 8;
+pub const BLUR_SHRINK: usize = 4;
+pub const BLUR_RADIUS: usize = 6;
 pub const BLUR_PASSES: usize = 3;
 
-pub fn blur_frame(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
-    let w = w as usize;
-    let h = h as usize;
-    let mut src = rgba.to_vec();
+pub struct Blurred {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub fn blur_frame(rgba: &[u8], w: u32, h: u32) -> Blurred {
+    let (mut src, w, h) = shrink(rgba, w as usize, h as usize, BLUR_SHRINK);
     let mut tmp = vec![0u8; src.len()];
     for _ in 0..BLUR_PASSES {
         box_blur_h(&src, &mut tmp, w, h, BLUR_RADIUS);
         box_blur_v(&tmp, &mut src, w, h, BLUR_RADIUS);
     }
-    src
+    Blurred {
+        width: w as u32,
+        height: h as u32,
+        rgba: src,
+    }
+}
+
+fn shrink(src: &[u8], w: usize, h: usize, by: usize) -> (Vec<u8>, usize, usize) {
+    let (sw, sh) = (w.div_ceil(by), h.div_ceil(by));
+    let mut out = Vec::with_capacity(sw * sh * 4);
+    let mut sums = vec![[0u32; 4]; sw];
+    for rows in src.chunks(w * 4 * by) {
+        sums.fill([0; 4]);
+        for row in rows.chunks_exact(w * 4) {
+            for (sum, block) in sums.iter_mut().zip(row.chunks(by * 4)) {
+                for px in block.chunks_exact(4) {
+                    for (total, value) in sum.iter_mut().zip(px) {
+                        *total += *value as u32;
+                    }
+                }
+            }
+        }
+        let height = rows.len() / (w * 4);
+        for (x, sum) in sums.iter().enumerate() {
+            let count = (by.min(w - x * by) * height) as u32;
+            out.extend(sum.map(|total| (total / count) as u8));
+        }
+    }
+    (out, sw, sh)
 }
 
 fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
@@ -406,7 +449,7 @@ pub fn bounds(shape: &Shape) -> Option<egui::Rect> {
             *center,
             egui::Vec2::splat(radius * 2.0),
         )),
-        Shape::Pixelate { .. } | Shape::Blur { .. } => None,
+        Shape::Pixelate { .. } | Shape::Blur { .. } | Shape::BlurArea { .. } => None,
     }
 }
 
@@ -446,7 +489,7 @@ pub fn recolored(shape: &Shape, new: egui::Color32) -> Shape {
             let alpha = color.a();
             *color = egui::Color32::from_rgba_unmultiplied(new.r(), new.g(), new.b(), alpha);
         }
-        Shape::Pixelate { .. } | Shape::Blur { .. } => {}
+        Shape::Pixelate { .. } | Shape::Blur { .. } | Shape::BlurArea { .. } => {}
     }
     out
 }
@@ -463,7 +506,7 @@ pub fn colour_of(shape: &Shape) -> Option<egui::Color32> {
             let [r, g, b, _] = color.to_srgba_unmultiplied();
             Some(egui::Color32::from_rgb(r, g, b))
         }
-        Shape::Pixelate { .. } | Shape::Blur { .. } => None,
+        Shape::Pixelate { .. } | Shape::Blur { .. } | Shape::BlurArea { .. } => None,
     }
 }
 
@@ -530,7 +573,7 @@ pub fn shape_hit(shapes: &[Shape], p: egui::Pos2) -> Option<usize> {
                 pos, text, size, ..
             } => text_box(*pos, text, *size).contains(p),
             Shape::Pixelate { .. } => false,
-            Shape::Blur { .. } => false,
+            Shape::Blur { .. } | Shape::BlurArea { .. } => false,
             Shape::Ellipse { rect, width, .. } => {
                 let (c, r) = (rect.center(), rect.size() / 2.0);
                 if r.x <= f32::EPSILON || r.y <= f32::EPSILON {
@@ -608,6 +651,9 @@ pub fn translated(shape: &Shape, d: egui::Vec2) -> Shape {
             points: points.iter().map(|p| *p + d).collect(),
             radius: *radius,
         },
+        Shape::BlurArea { rect } => Shape::BlurArea {
+            rect: rect.translate(d),
+        },
         Shape::Ellipse { rect, color, width } => Shape::Ellipse {
             rect: rect.translate(d),
             color: *color,
@@ -625,6 +671,14 @@ pub fn translated(shape: &Shape, d: egui::Vec2) -> Shape {
             radius: *radius,
         },
     }
+}
+
+pub fn is_blur(shape: &Shape) -> bool {
+    matches!(shape, Shape::Blur { .. } | Shape::BlurArea { .. })
+}
+
+pub fn is_redaction(shape: &Shape) -> bool {
+    is_blur(shape) || matches!(shape, Shape::Pixelate { .. })
 }
 
 pub fn paint(
@@ -775,6 +829,17 @@ pub fn paint(
                 );
                 painter.rect_filled(r, 0, color);
             }
+        }
+        Shape::BlurArea { rect } => {
+            painter.image(
+                blur_tex,
+                egui::Rect::from_min_max(to_screen(rect.min), to_screen(rect.max)),
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x / frame_w, rect.min.y / frame_h),
+                    egui::pos2(rect.max.x / frame_w, rect.max.y / frame_h),
+                ),
+                egui::Color32::WHITE,
+            );
         }
         Shape::Blur { points, radius } => {
             if points.is_empty() {
@@ -1250,5 +1315,63 @@ mod tests {
             Shape::Ellipse { rect, .. } => assert_eq!(rect.min, pos2(10.0, -5.0)),
             _ => panic!("still an ellipse"),
         }
+    }
+
+    fn striped(w: u32, h: u32, stripe: u32) -> Vec<u8> {
+        (0..h)
+            .flat_map(|_| 0..w)
+            .flat_map(|x| {
+                let v = if (x / stripe) % 2 == 0 { 0 } else { 255 };
+                [v, v, v, 255]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn blur_wipes_out_strokes_of_large_text() {
+        let b = blur_frame(&striped(400, 80, 10), 400, 80);
+        assert_eq!((b.width, b.height), (100, 20));
+        let middle = &b.rgba[(10 * 100 + 25) * 4..(10 * 100 + 75) * 4];
+        let values = middle.iter().step_by(4);
+        let (min, max) = (values.clone().min().unwrap(), values.max().unwrap());
+        assert!(max - min < 8, "strokes still show: {min}..{max}");
+    }
+
+    #[test]
+    fn blur_keeps_a_flat_colour_on_sizes_that_do_not_divide() {
+        let frame = [10u8, 200, 30, 255].repeat(403 * 81);
+        let b = blur_frame(&frame, 403, 81);
+        assert_eq!((b.width, b.height), (101, 21));
+        assert_eq!(b.rgba.len(), 101 * 21 * 4);
+        assert!(b.rgba.chunks_exact(4).all(|px| px == [10, 200, 30, 255]));
+    }
+
+    #[test]
+    fn shrinking_averages_each_block() {
+        let src = [[0u8; 4], [100; 4], [200; 4], [50; 4], [150; 4], [10; 4]].concat();
+        assert_eq!(
+            shrink(&src, 3, 2, 2),
+            ([[75u8; 4], [105; 4]].concat(), 2, 1)
+        );
+    }
+
+    #[test]
+    fn a_blurred_area_counts_as_hidden_content() {
+        let area = Shape::BlurArea {
+            rect: egui::Rect::from_min_max(pos2(1.0, 2.0), pos2(30.0, 40.0)),
+        };
+        let line = Shape::Line {
+            from: pos2(0.0, 0.0),
+            to: pos2(1.0, 1.0),
+            color: Color32::RED,
+            width: 1.0,
+        };
+        let pixels = Shape::Pixelate {
+            cell: 16.0,
+            cells: Vec::new(),
+        };
+        assert!(is_blur(&area) && is_redaction(&area));
+        assert!(!is_blur(&pixels) && is_redaction(&pixels));
+        assert!(!is_redaction(&line));
     }
 }

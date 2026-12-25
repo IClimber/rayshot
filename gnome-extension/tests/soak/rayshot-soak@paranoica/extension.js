@@ -8,10 +8,12 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {MAX_FAILURES} from '../rayshot@paranoica/backoff.js';
 import {defaultSeat} from '../rayshot@paranoica/compat.js';
+import {HUNG_MS, STALLED_MS} from '../rayshot@paranoica/heartbeat.js';
 import {Displays} from './displays.js';
 
 const TICK_MS = 20;
 const STEP_TIMEOUT_MS = 5000;
+const SIGSTOP = 19;
 
 function rssKb(pid) {
     try {
@@ -237,6 +239,11 @@ export default class SoakDriver extends Extension {
             next => this._copiesText(next),
             next => this._focusStolen(next),
             next => this._heldKey(next),
+            next => this._fastPixels(next),
+            next => this._hungEditor(next, false),
+            next => this._hungEditor(next, true),
+            next => this._stuckStart(next),
+            next => this._deadEditor(next),
             next => this._spareCrashes(next),
             next => this._freshFrames(next),
             next => this._layoutChanges(next),
@@ -252,6 +259,7 @@ export default class SoakDriver extends Extension {
                 this._finish(null);
                 return;
             }
+            r._serverFailures = 0;
             waitFor(() => !r._busy && r._server?.ready, () => steps[i](() => run(i + 1)),
                 () => this._finish(`scenario ${i}: no warm spare in time`));
         };
@@ -554,6 +562,78 @@ export default class SoakDriver extends Extension {
         }, () => this._finish(`${name}: helper window did not show`));
     }
 
+    _fastPixels(next) {
+        const r = this._rayshot;
+        const name = 'pixels come without a PNG';
+        if (!GLib.getenv('RAYSHOT_SOAK_FAST')) {
+            next();
+            return;
+        }
+        const started = GLib.get_monotonic_time();
+        r._capture();
+        waitFor(() => r._overlay?.shown && r._overlay.framePath, () => {
+            const ms = Math.round((GLib.get_monotonic_time() - started) / 1000);
+            const ok = r._overlay.hasPixels === true;
+            this._result(name, ok, ok ? `editor open with its pixels after ${ms} ms` : 'the slower capture was used');
+            this._endSession(next);
+        }, () => this._finish(`${name}: overlay did not show`));
+    }
+
+    _hungEditor(next, hotkey) {
+        const r = this._rayshot;
+        const name = hotkey ? 'hotkey closes a hung editor' : 'a hung editor is closed by itself';
+        r._capture();
+        waitFor(() => r._overlay?.shown && r._overlay.framePath, () => {
+            const overlay = r._overlay;
+            const started = GLib.get_monotonic_time();
+            const freed = () => waitFor(() => !r._busy && !r._frozen, () => {
+                const ms = Math.round((GLib.get_monotonic_time() - started) / 1000);
+                this._result(name, true, `the screen is free after ${ms} ms`);
+                next();
+            }, () => this._finish(`${name}: the screen stayed frozen`), HUNG_MS + STEP_TIMEOUT_MS);
+            overlay.proc.send_signal(SIGSTOP);
+            if (!hotkey) {
+                freed();
+                return;
+            }
+            waitFor(() => overlay.heartbeat.silentFor(STALLED_MS), () => {
+                r._capture();
+                freed();
+            }, () => this._finish(`${name}: the silence was not noticed`));
+        }, () => this._finish(`${name}: overlay did not show`));
+    }
+
+    _stuckStart(next) {
+        const r = this._rayshot;
+        const name = 'hotkey frees the screen when the editor never shows';
+        r._server.proc.send_signal(SIGSTOP);
+        r._capture();
+        waitFor(() => r._frozen, () => {
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, STALLED_MS + 200, () => {
+                const waiting = r._frozen !== null && !r._overlay?.shown;
+                r._capture();
+                waitFor(() => !r._busy && !r._frozen, () => {
+                    this._result(name, waiting, waiting ? 'the screen is free again' : 'the editor showed anyway');
+                    next();
+                }, () => this._finish(`${name}: the screen stayed frozen`), 1000);
+                return GLib.SOURCE_REMOVE;
+            });
+        }, () => this._finish(`${name}: the screen did not freeze`));
+    }
+
+    _deadEditor(next) {
+        const r = this._rayshot;
+        const name = 'a crashed editor frees the screen';
+        r._capture();
+        waitFor(() => r._overlay?.shown && r._overlay.framePath, () => {
+            r._overlay.proc.send_signal(6);
+            waitFor(() => !r._busy && !r._frozen, () => {
+                this._result(name, true, 'the screen is free again');
+                next();
+            }, () => this._finish(`${name}: the screen stayed frozen`), 1000);
+        }, () => this._finish(`${name}: overlay did not show`));
+    }
+
     _cancelBeforeFirstFrame(next, i, stats) {
         const r = this._rayshot;
         const name = 'first frame after cancelling';
@@ -682,10 +762,10 @@ export default class SoakDriver extends Extension {
         }, () => this._finish(`${name}: the helper never got the focus`));
     }
 
-    _captureAndCheck(name, check, then) {
+    _captureAndCheck(name, check, then, settled = () => true) {
         const r = this._rayshot;
         r._capture();
-        waitFor(() => r._overlay?.shown && r._overlay.framePath, () => {
+        waitFor(() => r._overlay?.shown && r._overlay.framePath && settled(r._overlay), () => {
             const problem = check(r._overlay);
             this._endSession(() => then(problem));
         }, () => this._finish(`${name}: overlay did not show`));
@@ -702,8 +782,17 @@ export default class SoakDriver extends Extension {
             greens.push(pixbuf.read_pixel_bytes().get_data()[80 * pixbuf.get_rowstride() + 80 * 4 + 1]);
             return writeFrame.call(r, pixbuf, t0);
         };
+        const grab = r._grabber.grab;
+        r._grabber.grab = (stage, path, then) => grab.call(r._grabber, stage, path, size => {
+            if (size) {
+                const pixels = GLib.file_get_contents(path)[1];
+                greens.push(pixels[80 * (pixels.length / size.height) + 80 * 4 + 1]);
+            }
+            then(size);
+        });
         const done = (ok, detail) => {
             r._writeFrame = writeFrame;
+            r._grabber.grab = grab;
             square.destroy();
             this._result(name, ok, detail);
             next();
@@ -736,6 +825,10 @@ export default class SoakDriver extends Extension {
             const monitors = [...overlay.windows.keys()].map(w => w.get_monitor()).sort().join(',');
             return `${overlay.windows.size} windows on monitors ${monitors || 'none'}, frame ${overlay.texture.get_width()}`;
         };
+        const spread = overlay => {
+            const monitors = [...overlay.windows.keys()].map(w => w.get_monitor());
+            return monitors.length === global.display.get_n_monitors() && new Set(monitors).size === monitors.length;
+        };
         state(([serial, monitors, logical]) => {
             const mode = Object.fromEntries(monitors.map(([spec, modes]) =>
                 [spec[0], modes.find(m => m[6]['is-current'])?.[0]]));
@@ -760,7 +853,7 @@ export default class SoakDriver extends Extension {
                                         two === '2 windows on monitors 0,1, frame 3840';
                                     this._result(name, ok, `one monitor: ${one}; both again: ${two}`);
                                     next();
-                                });
+                                }, spread);
                             }, () => fail('the second monitor did not come back'));
                         }));
                     });

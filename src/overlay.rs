@@ -57,6 +57,9 @@ enum UserEvent {
         from: (f32, f32),
         to: (f32, f32),
     },
+    Ping {
+        id: u64,
+    },
     Quit,
 }
 
@@ -142,6 +145,19 @@ fn read_commands(proxy: winit::event_loop::EventLoopProxy<UserEvent>) {
                 eprintln!("[rayshot] live frame read {:?}", started.elapsed());
                 UserEvent::SessionFrame { id, result }
             }
+            Some(Command::Pixels {
+                id,
+                width,
+                height,
+                path,
+            }) => {
+                let started = std::time::Instant::now();
+                let result = crate::capture::read_pixels_file(&path, width, height)
+                    .map_err(|e| format!("{e:#}"));
+                eprintln!("[rayshot] live pixels read {:?}", started.elapsed());
+                UserEvent::SessionFrame { id, result }
+            }
+            Some(Command::Ping { id }) => UserEvent::Ping { id },
             Some(Command::Cancel { id }) => UserEvent::Cancel { id },
             Some(Command::Select { id, from, to }) => UserEvent::Select { id, from, to },
             Some(Command::Quit) => break,
@@ -257,7 +273,7 @@ struct OverlayApp {
     shape_drag: Option<(usize, Option<crate::scene::Grip>, crate::scene::Shape)>,
     selected: Option<usize>,
     text_sel: Option<(usize, usize, usize)>,
-    blurred: Option<Arc<Vec<u8>>>,
+    blurred: Option<Arc<crate::scene::Blurred>>,
 }
 
 impl OverlayApp {
@@ -762,7 +778,7 @@ impl ApplicationHandler<UserEvent> for OverlayApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
-        match self.toast.as_ref().map(|(_, at)| *at + TOAST_FOR) {
+        match self.toast.as_ref().map(|(_, until)| *until) {
             Some(end) if end > std::time::Instant::now() => {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(end));
             }
@@ -800,6 +816,7 @@ impl ApplicationHandler<UserEvent> for OverlayApp {
                 self.sel_offset = egui::Vec2::ZERO;
                 self.request_redraw_all();
             }
+            UserEvent::Ping { id } => reply(&format!("pong {id}")),
             UserEvent::Cancel { id } => {
                 if self.session == Some(id) {
                     eprintln!("[rayshot] session {id} cancelled");
@@ -1518,8 +1535,8 @@ impl OverlayApp {
         if let (Some(b), Some(shared)) = (self.blurred.as_ref(), self.shared.as_mut()) {
             if shared.blur_view.is_none() {
                 let extent = wgpu::Extent3d {
-                    width: frame_wu,
-                    height: frame_hu,
+                    width: b.width,
+                    height: b.height,
                     depth_or_array_layers: 1,
                 };
                 let tex = shared.device.create_texture(&wgpu::TextureDescriptor {
@@ -1539,11 +1556,11 @@ impl OverlayApp {
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    b.as_slice(),
+                    &b.rgba,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(4 * frame_wu),
-                        rows_per_image: Some(frame_hu),
+                        bytes_per_row: Some(4 * b.width),
+                        rows_per_image: Some(b.height),
                     },
                     extent,
                 );
@@ -1595,7 +1612,7 @@ impl OverlayApp {
         if frame_tex.is_none() && !live {
             return Ok(());
         }
-        let blur_tex = win.blur_texture_id.or(frame_tex);
+        let blur_tex = win.blur_texture_id;
         let raw_cursor = win.cursor;
         let ctx = win.egui_ctx.clone();
         let raw_input = win.egui_state.take_egui_input(&win.window);
@@ -1632,7 +1649,7 @@ impl OverlayApp {
         let toast = self
             .toast
             .as_ref()
-            .filter(|(_, at)| at.elapsed() < TOAST_FOR)
+            .filter(|(_, until)| *until > std::time::Instant::now())
             .map(|(text, _)| text.clone());
         let width_before = stroke_width;
         let shapes = self.scene.shapes();
@@ -2004,9 +2021,15 @@ impl OverlayApp {
                                 }
                                 Tool::Blur => {
                                     if frame_px.is_some() {
-                                        draft = Some(Shape::Blur {
-                                            points: vec![fp],
-                                            radius: crate::scene::BLUR_BRUSH,
+                                        draft = Some(if shift {
+                                            Shape::Blur {
+                                                points: vec![fp],
+                                                radius: crate::scene::BLUR_BRUSH,
+                                            }
+                                        } else {
+                                            Shape::BlurArea {
+                                                rect: egui::Rect::from_min_max(fp, fp),
+                                            }
                                         });
                                     }
                                 }
@@ -2092,8 +2115,12 @@ impl OverlayApp {
                                     }
                                 }
                                 Tool::Blur => {
-                                    if let Some(Shape::Blur { points, .. }) = &mut draft {
-                                        points.push(fp);
+                                    match (&mut draft, draft_start) {
+                                        (Some(Shape::Blur { points, .. }), _) => points.push(fp),
+                                        (Some(Shape::BlurArea { rect }), Some(st)) => {
+                                            *rect = egui::Rect::from_two_pos(st, fp);
+                                        }
+                                        _ => {}
                                     }
                                 }
                                 _ => {}
@@ -2112,7 +2139,11 @@ impl OverlayApp {
                 Tool::Pen | Tool::Line => Some((stroke_width * 0.5).max(5.0)),
                 Tool::Marker => Some(8.0),
                 Tool::Pixelate => Some(crate::scene::PIXEL_BRUSH),
-                Tool::Blur => Some(crate::scene::BLUR_BRUSH),
+                Tool::Blur
+                    if matches!(draft, Some(Shape::Blur { .. })) || (shift && draft.is_none()) =>
+                {
+                    Some(crate::scene::BLUR_BRUSH)
+                }
                 _ => None,
             };
             let brush_active = resp.hovered() || resp.dragged();
@@ -2305,9 +2336,9 @@ impl OverlayApp {
                 painter.rect_filled(image_rect, 0, dim);
             }
 
-            let paint_shape = |shape: &Shape| match (blur_tex, shape) {
-                (None, Shape::Blur { .. }) => {}
-                (tex, _) => crate::scene::paint(
+            let paint_shape = |shape: &Shape| match blur_tex {
+                None if crate::scene::is_blur(shape) => {}
+                tex => crate::scene::paint(
                     painter,
                     shape,
                     &plain_to_screen,
@@ -2348,9 +2379,9 @@ impl OverlayApp {
                 );
                 lp.image(tex, r, luv, egui::Color32::WHITE);
                 let ls = |f: egui::Pos2| plain_to_screen(l.out_of_frame(f));
-                let paint_lensed = |shape: &Shape| match (blur_tex, shape) {
-                    (None, Shape::Blur { .. }) => {}
-                    (tex, _) => crate::scene::paint(
+                let paint_lensed = |shape: &Shape| match blur_tex {
+                    None if crate::scene::is_blur(shape) => {}
+                    tex => crate::scene::paint(
                         &lp,
                         shape,
                         &ls,
@@ -2646,7 +2677,7 @@ impl OverlayApp {
                                             .chord(crate::keys::Command::Tool(t))
                                             .label();
                                         if tool_button(ui, t.icon(), tool == t)
-                                            .on_hover_text(format!("{} ({key})", t.label()))
+                                            .on_hover_text(format!("{} ({key})", t.hint()))
                                             .clicked()
                                         {
                                             tool = t;
@@ -2830,11 +2861,11 @@ impl OverlayApp {
         self.picker_hsv = picker_hsv;
         self.hex_text = hex_text;
         if stroke_width != width_before {
-            self.toast = Some((format!("{stroke_width:.0} px"), std::time::Instant::now()));
+            self.show_toast(format!("{stroke_width:.0} px"));
         }
         if let Some(c) = picked {
             let text = hex(c);
-            self.toast = Some((format!("Copied {text}"), std::time::Instant::now()));
+            self.show_toast(format!("Copied {text}"));
             self.wait_colour_copy();
             self.colour_copy = Some(std::thread::spawn(move || {
                 if let Err(e) = crate::export::copy_text_to_clipboard(&text) {
@@ -2856,7 +2887,7 @@ impl OverlayApp {
             self.scene.edit(i, crate::scene::Group::Width, shape);
         }
         if let Some(size) = size_toast {
-            self.toast = Some((format!("{size:.0} px"), std::time::Instant::now()));
+            self.show_toast(format!("{size:.0} px"));
         }
         if tool != Tool::Select {
             selected = None;
@@ -2944,7 +2975,7 @@ impl OverlayApp {
             }
         }
         if let Some(s) = committed {
-            if !matches!(s, Shape::Pixelate { .. } | Shape::Blur { .. }) {
+            if !crate::scene::is_redaction(&s) {
                 crate::prefs::push_recent(&mut self.recent, self.color, &PALETTE);
             }
             self.scene.push(s);
@@ -3123,15 +3154,18 @@ impl OverlayApp {
         let mut renderer = Renderer::new(device, format, RendererOptions::default());
         let frame_tex_id =
             renderer.register_native_texture(device, frame_view, wgpu::FilterMode::Linear);
+        let shapes = self.scene.shapes();
         let blur_tex_id = match shared.blur_view.as_ref() {
             Some(v) => renderer.register_native_texture(device, v, wgpu::FilterMode::Linear),
+            None if shapes.iter().any(crate::scene::is_blur) => {
+                anyhow::bail!("the blurred frame is missing")
+            }
             None => frame_tex_id,
         };
 
         let frame_w = frame.width as f32;
         let frame_h = frame.height as f32;
         let sel_min = egui::pos2(fx, fy);
-        let shapes = self.scene.shapes();
 
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -3150,13 +3184,10 @@ impl OverlayApp {
             ui.painter()
                 .image(frame_tex_id, rect, uv, egui::Color32::WHITE);
             let to_screen = |p: egui::Pos2| egui::pos2(p.x - sel_min.x, p.y - sel_min.y);
-            let redaction = |s: &&crate::scene::Shape| {
-                matches!(
-                    s,
-                    crate::scene::Shape::Blur { .. } | crate::scene::Shape::Pixelate { .. }
-                )
-            };
-            for s in shapes.iter().filter(|s| !redactions_only || redaction(s)) {
+            for s in shapes
+                .iter()
+                .filter(|s| !redactions_only || crate::scene::is_redaction(s))
+            {
                 crate::scene::paint(
                     ui.painter(),
                     s,
@@ -3241,10 +3272,13 @@ impl OverlayApp {
             let _ = tx.send(r);
         });
         device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .context("device poll failed")?;
-        rx.recv()
-            .context("readback channel closed")?
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(READBACK_TIMEOUT),
+            })
+            .context("the GPU did not finish in time")?;
+        rx.try_recv()
+            .context("the GPU returned nothing")?
             .context("buffer map failed")?;
 
         let data = buffer.slice(..).get_mapped_range();
@@ -3275,8 +3309,11 @@ impl OverlayApp {
         let img = match self.export_image() {
             Ok(Some(img)) => img,
             Ok(None) => return Ok(None),
+            Err(e) if !self.scene.shapes().is_empty() => {
+                return Err(e.context("cannot draw the annotations"));
+            }
             Err(e) => {
-                eprintln!("[rayshot] annotated export failed ({e:#}); using raw crop");
+                eprintln!("[rayshot] export failed ({e:#}); using raw crop");
                 match (self.cropped_image(), self.export_size()) {
                     (Some(img), Some(size)) => resized_to(img, size),
                     _ => return Ok(None),
@@ -3306,6 +3343,18 @@ impl OverlayApp {
             t3.elapsed()
         );
         Ok(Some(path))
+    }
+
+    fn show_toast(&mut self, text: String) {
+        self.toast = Some((text, std::time::Instant::now() + TOAST_FOR));
+    }
+
+    fn complain(&mut self, text: &str) {
+        self.toast = Some((
+            text.to_string(),
+            std::time::Instant::now() + PROBLEM_TOAST_FOR,
+        ));
+        self.request_redraw_all();
     }
 
     fn request_redraw_all(&self) {
@@ -3480,9 +3529,9 @@ impl OverlayApp {
                     }
                     format!("Selection {} %", (self.sel_zoom * 100.0).round())
                 } else {
-                    "Select an area first".to_string()
+                    NO_SELECTION.to_string()
                 };
-                self.toast = Some((text, std::time::Instant::now()));
+                self.show_toast(text);
                 self.request_redraw_all();
             }
             Command::ScreenZoomIn | Command::ScreenZoomOut | Command::ScreenZoomReset => {
@@ -3493,7 +3542,7 @@ impl OverlayApp {
                 };
                 self.set_zoom(next);
                 let percent = (self.zoom * 100.0).round();
-                self.toast = Some((format!("Screen {percent} %"), std::time::Instant::now()));
+                self.show_toast(format!("Screen {percent} %"));
                 self.request_redraw_all();
             }
         }
@@ -3711,8 +3760,14 @@ impl OverlayApp {
                 eprintln!("[rayshot] kept a copy at {}", path.display());
                 self.close(event_loop);
             }
-            Ok(None) => eprintln!("[rayshot] nothing to copy (no selection)"),
-            Err(e) => eprintln!("[rayshot] finish failed: {e:?}"),
+            Ok(None) => {
+                eprintln!("[rayshot] nothing to copy (no selection)");
+                self.complain(NO_SELECTION);
+            }
+            Err(e) => {
+                eprintln!("[rayshot] finish failed: {e:?}");
+                self.complain(&format!("Not copied: {e:#}"));
+            }
         }
     }
 
@@ -3724,10 +3779,12 @@ impl OverlayApp {
             Ok(Some(img)) => crate::export::to_png_bytes(&img),
             Ok(None) => {
                 eprintln!("[rayshot] nothing to save (no selection)");
+                self.complain(NO_SELECTION);
                 return;
             }
             Err(e) => {
                 eprintln!("[rayshot] save render failed: {e:#}");
+                self.complain(&format!("Not saved: {e:#}"));
                 return;
             }
         };
@@ -3735,6 +3792,7 @@ impl OverlayApp {
             Ok(path) => path,
             Err(e) => {
                 eprintln!("[rayshot] save as failed: {e:#}");
+                self.complain(&format!("Not saved: {e:#}"));
                 return;
             }
         };
@@ -3746,7 +3804,10 @@ impl OverlayApp {
                 );
                 self.close(event_loop);
             }
-            Err(e) => eprintln!("[rayshot] save as failed to start: {e}"),
+            Err(e) => {
+                eprintln!("[rayshot] save as failed to start: {e}");
+                self.complain(&format!("Not saved: {e}"));
+            }
         }
     }
 
@@ -3758,10 +3819,12 @@ impl OverlayApp {
             Ok(Some(img)) => img,
             Ok(None) => {
                 eprintln!("[rayshot] nothing to read (no selection)");
+                self.complain(NO_SELECTION);
                 return;
             }
             Err(e) => {
                 eprintln!("[rayshot] copy text render failed: {e:#}");
+                self.complain(&format!("Text not copied: {e:#}"));
                 return;
             }
         };
@@ -3771,6 +3834,7 @@ impl OverlayApp {
             Ok(path) => path,
             Err(e) => {
                 eprintln!("[rayshot] copy text failed: {e:#}");
+                self.complain(&format!("Text not copied: {e:#}"));
                 return;
             }
         };
@@ -3782,6 +3846,7 @@ impl OverlayApp {
             Err(e) => {
                 let _ = std::fs::remove_file(&path);
                 eprintln!("[rayshot] copy text failed to start: {e}");
+                self.complain(&format!("Text not copied: {e}"));
             }
         }
     }
@@ -3794,10 +3859,12 @@ impl OverlayApp {
             Ok(Some(img)) => img,
             Ok(None) => {
                 eprintln!("[rayshot] nothing to save (no selection)");
+                self.complain(NO_SELECTION);
                 return;
             }
             Err(e) => {
                 eprintln!("[rayshot] save render failed: {e:#}");
+                self.complain(&format!("Not saved: {e:#}"));
                 return;
             }
         };
@@ -3808,7 +3875,10 @@ impl OverlayApp {
                 eprintln!("[rayshot] saved {}", path.display());
                 self.close(event_loop);
             }
-            Err(e) => eprintln!("[rayshot] save failed: {e:#}"),
+            Err(e) => {
+                eprintln!("[rayshot] save failed: {e:#}");
+                self.complain(&format!("Not saved: {e:#}"));
+            }
         }
     }
 }
@@ -3828,6 +3898,9 @@ fn pixel_color(frame: &Frame, p: egui::Pos2) -> Option<egui::Color32> {
 
 use crate::prefs::{Button, WIDTH_RANGE, hex};
 const TOAST_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
+const PROBLEM_TOAST_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+const READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const NO_SELECTION: &str = "Select an area first";
 
 const SCROLL_STEP: f32 = 30.0;
 const WHEEL_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
@@ -6589,5 +6662,24 @@ mod tests {
             frame_regions(&[lrect(0.0, 0.0, 0.0, 720.0)], 3840.0, 1080.0),
             None
         );
+    }
+
+    #[test]
+    fn a_failed_export_never_copies_the_picture_without_its_drawings() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut app = super::OverlayApp::new(rt.handle().clone());
+        app.frame = Some(std::sync::Arc::new(crate::capture::Frame {
+            width: 8,
+            height: 8,
+            rgba: vec![255; 8 * 8 * 4],
+        }));
+        let area = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(8.0, 8.0));
+        app.selection = Some(area);
+        app.scene.push(crate::scene::Shape::BlurArea { rect: area });
+        assert!(app.finish().is_err(), "no gpu, so nothing can be drawn");
+        app.complain("Not copied");
+        assert!(app.toast.is_some());
     }
 }

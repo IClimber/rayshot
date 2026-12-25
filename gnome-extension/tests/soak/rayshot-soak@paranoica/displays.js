@@ -359,6 +359,10 @@ export class Displays {
                     this._lensExport(next);
                 else if (kind === 'lens-draw')
                     this._lensDraw(next);
+                else if (kind === 'blur-area')
+                    this._blur({brush: false}, next);
+                else if (kind === 'blur-brush')
+                    this._blur({brush: true}, next);
                 else if (kind === 'lens-grip')
                     this._lensGrip(next);
                 else if (kind === 'text-lines')
@@ -1048,6 +1052,45 @@ export class Displays {
                     ? `png ${pb.get_width()}x${pb.get_height()}, right and bottom edges where they were drawn`
                     : `right edge ${hex(edge)}, bottom edge ${hex(bottom)}, inside ${hex(inside)}, ` +
                       `where an unzoomed edge would be ${hex(unlensed)}, magnified mark ${hex(mark)}; ${redBox(pb)}`);
+                next();
+            }, fail)), () => fail('enter did not copy')));
+        }, fail);
+    }
+
+    _blur({brush}, next) {
+        const name = brush
+            ? 'the blur brush hides what it is drawn over'
+            : 'a blurred area hides what is inside and nothing else';
+        const r = this._r();
+        const fail = why => this._fail(name, why, next);
+        const {now, tap, move, press, release} = this._keyKit();
+        const shift = state => this._d._keyboard.notify_key(now(), KEY_LEFTSHIFT, state);
+        this._mark(310, 260, COLOURS[1]);
+        this._mark(600, 260, COLOURS[1]);
+        this._capture({x: 100, y: 100}, overlay => {
+            const s = overlay.texture.get_width() / global.stage.width;
+            if (!this._select(overlay, [200, 200, 800, 500], fail))
+                return;
+            const from = brush ? {x: 300, y: 280} : {x: 280, y: 230};
+            const to = brush ? {x: 360, y: 280} : {x: 380, y: 330};
+            sequence([
+                SELECT_SETTLE_MS,
+                () => {},
+                () => tap(Clutter.KEY_b),
+                () => move(from),
+                ...brush ? [() => shift(Clutter.KeyState.PRESSED)] : [],
+                press,
+                () => move({x: (from.x + to.x) / 2, y: (from.y + to.y) / 2}),
+                () => move(to),
+                release,
+                ...brush ? [() => shift(Clutter.KeyState.RELEASED)] : [],
+                () => tap(Clutter.KEY_Return),
+            ], () => waitFor(() => !r._busy, () => later(400, () => readPng(pb => {
+                const hidden = pixel(pb, 130 * s, 80 * s);
+                const kept = pixel(pb, 420 * s, 80 * s);
+                this._clearMarks();
+                const ok = hidden !== null && hidden[1] < 200 && near(kept, COLOURS[1]);
+                this._d._result(name, ok, `mark under the blur ${hex(hidden)}, mark next to it ${hex(kept)}`);
                 next();
             }, fail)), () => fail('enter did not copy')));
         }, fail);

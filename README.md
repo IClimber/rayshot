@@ -47,9 +47,15 @@ the package.
 
 rayshot needs `wl-clipboard` and a Vulkan driver, plus `xdg-desktop-portal`
 for the portal mode on other desktops. Copying text is optional and needs
-Tesseract with its language data: `tesseract`, `tesseract-data-eng` and
-`tesseract-data-rus` on Arch, `tesseract-ocr` and `tesseract-ocr-rus` on Debian
-and Ubuntu, `tesseract` and `tesseract-langpack-rus` on Fedora.
+Tesseract with its language data: `tesseract`, `tesseract-data-eng`,
+`tesseract-data-ukr` and `tesseract-data-rus` on Arch, `tesseract-ocr`,
+`tesseract-ocr-ukr` and `tesseract-ocr-rus` on Debian and Ubuntu, `tesseract`,
+`tesseract-langpack-ukr` and `tesseract-langpack-rus` on Fedora. Whichever of
+English, Ukrainian and Russian are installed are read together.
+
+For the fastest capture GStreamer also needs its PipeWire plugin, which most
+GNOME systems already have for screen recording: `gst-plugin-pipewire` on Arch,
+`gstreamer1.0-pipewire` on Debian and Ubuntu, `pipewire-gstreamer` on Fedora.
 
 ## Usage
 
@@ -68,6 +74,7 @@ and Ubuntu, `tesseract` and `tesseract-langpack-rus` on Fedora.
 | `I` | colour picker, copies `#RRGGBB` | | middle drag | move what is zoomed |
 
 Hold **Shift** while drawing for straight lines at 45° steps, squares and circles.
+Blur covers the rectangle you drag; with Shift it is a brush.
 
 **Zoom.** With an area selected, `Ctrl+=` zooms in on the middle of the
 selection like a camera, through 150, 200, 300, 400 and 500 %, while the frame
@@ -111,8 +118,8 @@ to your pictures folder (`XDG_PICTURES_DIR`).
 
 | Command | |
 |---|---|
-| `rayshot install-hotkey [key]` | set the hotkey (`Print`); until then the extension listens on `Ctrl+Print` |
-| `rayshot uninstall-hotkey` | turn the extension off and give `Print` back to GNOME |
+| `rayshot install-hotkey [key]` | set the hotkey (`Print`), taking it from your own GNOME shortcut if one uses it; until then the extension listens on `Ctrl+Print` |
+| `rayshot uninstall-hotkey` | turn the extension off and give the key back to GNOME and to your own shortcut |
 | `rayshot warm [on\|off\|status]` | keep the warm editor process, or not |
 | `rayshot ocr --print <png>` | print the text Tesseract reads in a PNG |
 | `rayshot` | portal mode, for desktops without the extension |
@@ -133,7 +140,8 @@ On a GTX 1060, GNOME 51 and two 1080p monitors, from the keypress:
 | Text copied (`Ctrl+Shift+C`, a paragraph) | usually under a second |
 
 While idle the warm editor costs about 0.2 % of one core, 24 MB of its own
-memory and 196 MB of video memory; `rayshot warm off` frees all of it.
+memory and 196 MB of video memory, and the helper that reads the frame about
+35 MB of memory; `rayshot warm off` frees all of it.
 
 ## How it works
 
@@ -144,6 +152,16 @@ process waits with its GPU ready; its transparent windows are revealed through
 the frozen picture after their first frame, so nothing flashes. Each process
 serves one capture and the next one starts right away. If it is missing or
 crashes, the extension starts a fresh one for that capture.
+
+The editor also needs the pixels, to copy, save and blur them. A small helper
+process records one frame of the frozen screen through GNOME's screencast
+interface and leaves it uncompressed in RAM. When that is not possible, the
+extension has GNOME write a PNG instead, which takes from 0.3 to 3 s on a 4K
+screen.
+
+While the editor is open the extension pings it every second. An editor that
+stays silent for 10 s is closed and the screen is freed; pressing the hotkey
+again after 2 s of silence does it at once.
 
 ## Supported systems
 
@@ -166,9 +184,9 @@ sources, are in [docs/comparison.md](docs/comparison.md).
 
 ## Testing
 
-146 unit tests in Rust and five suites for the extension. A soak test runs a
+224 unit tests in Rust and seven suites for the extension. A soak test runs a
 headless GNOME Shell with a real rayshot through 100 warm and 20 cold captures
-and 16 scenarios (crashes, monitors unplugged, sleep, lock, copy failures,
+and 21 scenarios (crashes, a hung editor, monitors unplugged, sleep, lock, copy failures,
 OCR) and fails on any leak. A second suite drags real selections with a
 virtual pointer at 100 %, 150 % and 200 %, on mixed scaling, rotated, stacked
 and side-by-side monitors of different sizes, an ultrawide and a fullscreen
@@ -189,6 +207,7 @@ gnome-extension/tests/displays.sh
 | `Print` still opens GNOME's screenshot UI | run `rayshot install-hotkey Print` once. |
 | "rayshot keeps failing to prepare its overlay" | see `journalctl --user -b \| grep rayshot`, then `rayshot warm off` and `rayshot warm on`. |
 | The screen freezes but no editor appears | the GPU may be out of video memory; a screen recorder with a replay buffer is a common cause. |
+| "The rayshot editor stopped responding, so it was closed" | the editor hung and the screen was freed; take the screenshot again. |
 | The clipboard is empty after Enter | `wl-copy` did not get the focus in time; a notice says where the temporary copy is. |
 | "Install tesseract to copy text" | install Tesseract and its language data, see [Install](#install). |
 | `Print` does nothing after removing the package | `gsettings reset org.gnome.shell.keybindings show-screenshot-ui` |

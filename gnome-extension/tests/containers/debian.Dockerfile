@@ -5,4 +5,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gnome-shell gjs gir1.2-gtk-4.0 mesa-vulkan-drivers libvulkan1 \
         libegl-mesa0 libgl1-mesa-dri dbus dbus-user-session wl-clipboard \
         libglib2.0-bin procps findutils gawk xwayland fonts-cantarell tesseract-ocr tesseract-ocr-eng \
+        pipewire wireplumber gstreamer1.0-pipewire \
     && rm -rf /var/lib/apt/lists/*

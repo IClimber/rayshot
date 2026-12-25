@@ -60,6 +60,41 @@ pub fn read_frame_file(path: &std::path::Path) -> Result<Frame> {
     decode_strided(&data)
 }
 
+pub fn read_pixels_file(path: &std::path::Path, width: u32, height: u32) -> Result<Frame> {
+    let data = std::fs::read(path).with_context(|| format!("read pixels {}", path.display()))?;
+    let _ = std::fs::remove_file(path);
+    from_bgrx(data, width, height)
+}
+
+fn from_bgrx(mut data: Vec<u8>, width: u32, height: u32) -> Result<Frame> {
+    let row = (width as usize)
+        .checked_mul(4)
+        .context("pixels too large")?;
+    let rows = height as usize;
+    if row == 0 || rows == 0 || data.len() % rows != 0 || data.len() / rows < row {
+        return Err(anyhow!(
+            "{} bytes do not hold {width}x{height} pixels",
+            data.len()
+        ));
+    }
+    let stride = data.len() / rows;
+    if stride > row {
+        for y in 1..rows {
+            data.copy_within(y * stride..y * stride + row, y * row);
+        }
+        data.truncate(row * rows);
+    }
+    for px in data.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+    Ok(Frame {
+        width,
+        height,
+        rgba: data,
+    })
+}
+
 pub async fn capture_frame() -> Result<Frame> {
     let t0 = std::time::Instant::now();
     let response = Screenshot::request()
@@ -218,6 +253,31 @@ mod tests {
             &strided(u32::MAX, u32::MAX, u32::MAX, &ROW0),
         );
         assert!(read_frame_file(&path).is_err());
+    }
+
+    #[test]
+    fn pixels_become_opaque_rgba() {
+        let path = write_tmp("pixels.raw", &[1, 2, 3, 0, 5, 6, 7, 9]);
+        let frame = read_pixels_file(&path, 2, 1).unwrap();
+        assert_eq!((frame.width, frame.height), (2, 1));
+        assert_eq!(frame.rgba, [3, 2, 1, 255, 7, 6, 5, 255]);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn padding_at_the_end_of_pixel_rows_is_dropped() {
+        let data = [&[1, 2, 3, 0][..], &PAD, &[5, 6, 7, 0], &PAD].concat();
+        let frame = from_bgrx(data, 1, 2).unwrap();
+        assert_eq!(frame.rgba, [3, 2, 1, 255, 7, 6, 5, 255]);
+    }
+
+    #[test]
+    fn rejects_pixels_of_another_size() {
+        assert!(from_bgrx(vec![0; 12], 2, 2).is_err());
+        assert!(from_bgrx(vec![0; 17], 2, 2).is_err());
+        assert!(from_bgrx(Vec::new(), 1, 1).is_err());
+        assert!(from_bgrx(vec![0; 16], 0, 2).is_err());
+        assert!(from_bgrx(vec![0; 16], u32::MAX, u32::MAX).is_err());
     }
 
     #[test]

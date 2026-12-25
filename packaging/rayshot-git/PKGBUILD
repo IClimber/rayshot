@@ -11,7 +11,9 @@ depends=('wl-clipboard' 'xdg-desktop-portal' 'vulkan-icd-loader')
 optdepends=('gnome-shell: instant capture and the Print hotkey through the bundled extension'
             'tesseract: copy the text in a selection (Ctrl+Shift+C)'
             'tesseract-data-eng: English text recognition'
-            'tesseract-data-rus: Russian text recognition')
+            'tesseract-data-ukr: Ukrainian text recognition'
+            'tesseract-data-rus: Russian text recognition'
+            'gst-plugin-pipewire: faster capture')
 makedepends=('cargo' 'glib2' 'git')
 provides=('rayshot')
 conflicts=('rayshot')

@@ -100,6 +100,15 @@ case "${RAYSHOT_SOAK_DEBUG:-}" in
 esac
 unset WAYLAND_DISPLAY DISPLAY
 
+PIPEWIRE=
+export RAYSHOT_SOAK_FAST=
+if command -v pipewire >/dev/null && command -v wireplumber >/dev/null && [ -z "${RAYSHOT_SOAK_SLOW:-}" ]; then
+    PROFILE=
+    wireplumber --help 2>&1 | grep -q -- --profile && PROFILE='--profile policy'
+    PIPEWIRE="pipewire & wireplumber $PROFILE &"
+    RAYSHOT_SOAK_FAST=1
+fi
+
 RAYSHOT_NESTED_TAG="$TAG" dbus-run-session -- sh -c "
     gsettings set org.gnome.shell disable-user-extensions false
     gsettings set org.gnome.shell enabled-extensions \"['rayshot@paranoica', 'rayshot-soak@paranoica']\"
@@ -108,6 +117,7 @@ RAYSHOT_NESTED_TAG="$TAG" dbus-run-session -- sh -c "
     gsettings set org.gnome.mutter experimental-features \"$MUTTER_FEATURES\"
     gsettings --schemadir \"$EXT/rayshot@paranoica/schemas\" set org.gnome.shell.extensions.rayshot debug-log $DEBUG_LOG
     gsettings set org.gnome.desktop.input-sources sources \"[('xkb', 'us'), ('xkb', 'ru')]\"
+    $PIPEWIRE
     exec gnome-shell --headless --wayland $MONITORS
 " >"$WORK/shell.log" 2>&1 &
 SHELL_PID=$!

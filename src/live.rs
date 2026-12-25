@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
+const PANIC_EXIT: i32 = 101;
 pub const TOO_LARGE_EXIT: i32 = 4;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +24,15 @@ pub enum Command {
     Frame {
         id: u64,
         path: PathBuf,
+    },
+    Pixels {
+        id: u64,
+        width: u32,
+        height: u32,
+        path: PathBuf,
+    },
+    Ping {
+        id: u64,
     },
     Cancel {
         id: u64,
@@ -72,6 +82,20 @@ fn parse_select(rest: &str) -> Option<Command> {
         .then_some(Command::Select { id, from, to })
 }
 
+fn parse_pixels(rest: &str) -> Option<Command> {
+    let mut parts = rest.splitn(4, ' ');
+    let id = parts.next()?.parse().ok()?;
+    let width = parts.next()?.parse().ok().filter(|&w: &u32| w > 0)?;
+    let height = parts.next()?.parse().ok().filter(|&h: &u32| h > 0)?;
+    let path = parts.next().filter(|p| !p.trim().is_empty())?;
+    Some(Command::Pixels {
+        id,
+        width,
+        height,
+        path: PathBuf::from(path),
+    })
+}
+
 pub fn parse_command(line: &str) -> Option<Command> {
     let line = line.trim_end_matches(['\n', '\r']);
     if line == "quit" {
@@ -87,6 +111,12 @@ pub fn parse_command(line: &str) -> Option<Command> {
     }
     if let Some(rest) = line.strip_prefix("select ") {
         return parse_select(rest);
+    }
+    if let Some(rest) = line.strip_prefix("pixels ") {
+        return parse_pixels(rest);
+    }
+    if let Some(id) = line.strip_prefix("ping ") {
+        return id.parse().ok().map(|id| Command::Ping { id });
     }
     if let Some(id) = line.strip_prefix("cancel ") {
         return id.parse().ok().map(|id| Command::Cancel { id });
@@ -116,6 +146,14 @@ pub fn skip_core_dumps() {
     }
 }
 
+pub fn exit_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        unsafe { libc::_exit(PANIC_EXIT) }
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +181,25 @@ mod tests {
         assert_ne!(core_limit().0, 0, "precondition: dumps enabled");
         super::skip_core_dumps();
         assert_eq!(core_limit(), (0, hard));
+    }
+
+    #[test]
+    fn a_panic_in_any_thread_ends_the_program() {
+        const CHILD: &str = "RAYSHOT_TEST_PANIC";
+        if std::env::var_os(CHILD).is_some() {
+            exit_on_panic();
+            let _ = std::thread::spawn(|| panic!("on purpose")).join();
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "live::tests::a_panic_in_any_thread_ends_the_program",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(PANIC_EXIT));
     }
 
     fn frame(id: u64, path: &str) -> Option<Command> {
@@ -287,6 +344,40 @@ mod tests {
         assert_eq!(parse_command("show 1920 1080"), None);
         assert_eq!(parse_command("show -1 2 2"), None);
         assert_eq!(parse_command("show 3 4294967296 1"), None);
+    }
+
+    #[test]
+    fn parses_pixels_with_spaces_in_the_path() {
+        assert_eq!(
+            parse_command("pixels 7 3840 2160 /run/user/1000/a b/frame-1.raw\n"),
+            Some(Command::Pixels {
+                id: 7,
+                width: 3840,
+                height: 2160,
+                path: PathBuf::from("/run/user/1000/a b/frame-1.raw")
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_bad_pixels() {
+        for line in [
+            "pixels 7 3840 2160",
+            "pixels 7 3840 2160 ",
+            "pixels 7 0 2160 /x",
+            "pixels 7 3840 0 /x",
+            "pixels 7 a b /x",
+            "pixels /x",
+        ] {
+            assert_eq!(parse_command(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_ping() {
+        assert_eq!(parse_command("ping 4\n"), Some(Command::Ping { id: 4 }));
+        assert_eq!(parse_command("ping"), None);
+        assert_eq!(parse_command("ping x"), None);
     }
 
     #[test]
