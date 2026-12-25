@@ -233,6 +233,11 @@ fn own_processes() -> Vec<(u32, Vec<String>)> {
     .collect()
 }
 
+// GNOME gives a key to one owner. If a new owner asks before the old one lets go, nobody gets it.
+fn wait_for_key_release() {
+    std::thread::sleep(std::time::Duration::from_millis(500));
+}
+
 fn retire_old_setup() {
     let _ = std::fs::remove_file(autostart_path());
     for pid in daemon_pids(&own_processes(), std::process::id()) {
@@ -412,19 +417,18 @@ pub fn install(binding: &str, daemon: bool) -> Result<()> {
         println!("If it still is not running, check `gnome-extensions info {EXTENSION}`.");
         return Ok(());
     }
-    crate::warm::gsettings(
-        &dir,
-        &[
-            "set",
-            crate::warm::SCHEMA,
-            "capture",
-            &gvariant_strv(binding),
-        ],
-    )?;
-
+    let set_capture =
+        |value: &str| crate::warm::gsettings(&dir, &["set", crate::warm::SCHEMA, "capture", value]);
+    let previous = crate::warm::gsettings(&dir, &["get", crate::warm::SCHEMA, "capture"])?;
+    set_capture("[]")?;
+    wait_for_key_release();
     retire_old_setup();
     give_back_bindings();
-    free_binding(binding)?;
+    if let Err(e) = free_binding(binding) {
+        set_capture(previous.trim())?;
+        return Err(e);
+    }
+    wait_for_key_release();
     if binding.eq_ignore_ascii_case("Print") {
         if let Some(cur) = gget(SHELL_KB, "show-screenshot-ui") {
             if let Some(parent) = print_backup_path().parent() {
@@ -436,6 +440,7 @@ pub fn install(binding: &str, daemon: bool) -> Result<()> {
         }
         gset(&["set", SHELL_KB, "show-screenshot-ui", "@as []"]);
     }
+    set_capture(&gvariant_strv(binding))?;
     println!("rayshot hotkey installed: {binding} opens rayshot through the GNOME extension");
     Ok(())
 }
@@ -448,6 +453,7 @@ pub fn uninstall() -> Result<()> {
         return Ok(());
     }
     gnome_extensions(&["disable", EXTENSION]);
+    wait_for_key_release();
     give_back_bindings();
     let restore = std::fs::read_to_string(print_backup_path())
         .ok()
