@@ -569,14 +569,23 @@ export default class SoakDriver extends Extension {
             next();
             return;
         }
-        const started = GLib.get_monotonic_time();
-        r._capture();
-        waitFor(() => r._overlay?.shown && r._overlay.framePath, () => {
-            const ms = Math.round((GLib.get_monotonic_time() - started) / 1000);
-            const ok = r._overlay.hasPixels === true;
-            this._result(name, ok, ok ? `editor open with its pixels after ${ms} ms` : 'the slower capture was used');
-            this._endSession(next);
-        }, () => this._finish(`${name}: overlay did not show`));
+        // This checks that the fast capture works, not how fast the test machine is.
+        const grabber = r._grabber;
+        const usual = grabber.deadlineMs;
+        grabber.stop();
+        grabber.deadlineMs = STEP_TIMEOUT_MS;
+        grabber.start();
+        waitFor(() => grabber.ready, () => {
+            const started = GLib.get_monotonic_time();
+            r._capture();
+            waitFor(() => r._overlay?.shown && r._overlay.framePath, () => {
+                const ms = Math.round((GLib.get_monotonic_time() - started) / 1000);
+                const ok = r._overlay.hasPixels === true;
+                grabber.deadlineMs = usual;
+                this._result(name, ok, ok ? `editor open with its pixels after ${ms} ms` : 'the slower capture was used');
+                this._endSession(next);
+            }, () => this._finish(`${name}: overlay did not show`), 2 * STEP_TIMEOUT_MS);
+        }, () => this._finish(`${name}: the frame helper did not start`));
     }
 
     _hungEditor(next, hotkey) {

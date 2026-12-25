@@ -22,6 +22,7 @@ export class Grabber {
         this._job = null;
         this._lastId = 0;
         this._failures = 0;
+        this.deadlineMs = DEADLINE_MS;
     }
 
     get ready() {
@@ -68,9 +69,9 @@ export class Grabber {
 
     grab({width, height}, path, done) {
         const job = {id: ++this._lastId, done, timeoutId: 0};
-        job.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEADLINE_MS, () => {
+        job.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this.deadlineMs, () => {
             job.timeoutId = 0;
-            this._fail(`no frame in ${DEADLINE_MS}ms`);
+            this._fail(`no frame in ${this.deadlineMs}ms`);
             return GLib.SOURCE_REMOVE;
         });
         this._job = job;
