@@ -18,6 +18,10 @@ fn print_backup_path() -> PathBuf {
     home().join(".config/rayshot/print_backup")
 }
 
+fn shortcut_backup_path() -> PathBuf {
+    home().join(".config/rayshot/shortcut_backup")
+}
+
 fn autostart_path() -> PathBuf {
     home().join(".config/autostart/rayshot-daemon.desktop")
 }
@@ -54,6 +58,117 @@ fn format_paths(paths: &[String]) -> String {
             .join(", ");
         format!("[{inner}]")
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Shortcut {
+    path: String,
+    binding: String,
+}
+
+fn normal_binding(binding: &str) -> String {
+    let mut modifiers = Vec::new();
+    let mut key = binding.trim();
+    while let Some((modifier, rest)) = key.strip_prefix('<').and_then(|k| k.split_once('>')) {
+        modifiers.push(match modifier.to_ascii_lowercase().as_str() {
+            "primary" | "ctrl" | "ctl" => "control".to_string(),
+            other => other.to_string(),
+        });
+        key = rest;
+    }
+    modifiers.sort();
+    modifiers.push(key.to_ascii_lowercase());
+    modifiers.join("+")
+}
+
+fn clashing(shortcuts: Vec<Shortcut>, binding: &str) -> Vec<Shortcut> {
+    let wanted = normal_binding(binding);
+    shortcuts
+        .into_iter()
+        .filter(|s| normal_binding(&s.binding) == wanted)
+        .collect()
+}
+
+fn write_backup(shortcuts: &[Shortcut]) -> String {
+    shortcuts
+        .iter()
+        .map(|s| format!("{}\t{}\n", s.path, s.binding))
+        .collect()
+}
+
+fn read_backup(text: &str) -> Vec<Shortcut> {
+    text.lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(path, binding)| Shortcut {
+            path: path.to_string(),
+            binding: binding.to_string(),
+        })
+        .collect()
+}
+
+fn custom_schema(path: &str) -> String {
+    format!("{MEDIA_KEYS}.custom-keybinding:{path}")
+}
+
+fn custom_value(path: &str, key: &str) -> String {
+    gget(&custom_schema(path), key)
+        .and_then(|value| parse_paths(&value).into_iter().next())
+        .unwrap_or_default()
+}
+
+fn custom_shortcuts() -> Vec<Shortcut> {
+    let list = gget(MEDIA_KEYS, "custom-keybindings").unwrap_or_default();
+    parse_paths(&list)
+        .into_iter()
+        .map(|path| Shortcut {
+            binding: custom_value(&path, "binding"),
+            path,
+        })
+        .collect()
+}
+
+fn free_binding(binding: &str) -> Result<()> {
+    let taken = clashing(custom_shortcuts(), binding);
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let backup = shortcut_backup_path();
+    if let Some(parent) = backup.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&backup, write_backup(&taken))
+        .with_context(|| format!("cannot remember your shortcuts in {}", backup.display()))?;
+    for shortcut in &taken {
+        gset(&["set", &custom_schema(&shortcut.path), "binding", "''"]);
+        println!(
+            "took {} from your shortcut {:?} ({}); `rayshot uninstall-hotkey` gives it back",
+            shortcut.binding,
+            custom_value(&shortcut.path, "name"),
+            custom_value(&shortcut.path, "command"),
+        );
+    }
+    Ok(())
+}
+
+fn give_back_bindings() {
+    let backup = shortcut_backup_path();
+    let Ok(text) = std::fs::read_to_string(&backup) else {
+        return;
+    };
+    let current = custom_shortcuts();
+    for shortcut in read_backup(&text) {
+        let unused = |s: &Shortcut| s.path == shortcut.path && s.binding.is_empty();
+        if current.iter().any(unused) {
+            let binding = gvariant_string(&shortcut.binding);
+            gset(&["set", &custom_schema(&shortcut.path), "binding", &binding]);
+            println!(
+                "gave {} back to your shortcut {:?}",
+                shortcut.binding,
+                custom_value(&shortcut.path, "name")
+            );
+        }
+    }
+    let _ = std::fs::remove_file(backup);
 }
 
 fn without_rayshot_binding(list: &str) -> Option<String> {
@@ -131,7 +246,7 @@ fn retire_old_setup() {
     let list = gget(MEDIA_KEYS, "custom-keybindings").unwrap_or_default();
     if let Some(kept) = without_rayshot_binding(&list) {
         gset(&["set", MEDIA_KEYS, "custom-keybindings", &kept]);
-        let schema = format!("{MEDIA_KEYS}.custom-keybinding:{KB_PATH}");
+        let schema = custom_schema(KB_PATH);
         for key in ["name", "command", "binding"] {
             gset(&["reset", &schema, key]);
         }
@@ -308,6 +423,8 @@ pub fn install(binding: &str, daemon: bool) -> Result<()> {
     )?;
 
     retire_old_setup();
+    give_back_bindings();
+    free_binding(binding)?;
     if binding.eq_ignore_ascii_case("Print") {
         if let Some(cur) = gget(SHELL_KB, "show-screenshot-ui") {
             if let Some(parent) = print_backup_path().parent() {
@@ -331,6 +448,7 @@ pub fn uninstall() -> Result<()> {
         return Ok(());
     }
     gnome_extensions(&["disable", EXTENSION]);
+    give_back_bindings();
     let restore = std::fs::read_to_string(print_backup_path())
         .ok()
         .map(|s| s.trim().to_string())
@@ -358,6 +476,40 @@ mod tests {
     }
 
     const OTHER: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/";
+
+    fn shortcut(path: &str, binding: &str) -> Shortcut {
+        Shortcut {
+            path: path.to_string(),
+            binding: binding.to_string(),
+        }
+    }
+
+    #[test]
+    fn finds_shortcuts_on_the_same_key_however_it_is_written() {
+        let all = vec![
+            shortcut("/a/", "Print"),
+            shortcut("/b/", "<Primary>Print"),
+            shortcut("/c/", "<Shift><Control>Print"),
+            shortcut("/d/", ""),
+        ];
+        let paths = |binding: &str| -> Vec<String> {
+            clashing(all.clone(), binding)
+                .into_iter()
+                .map(|s| s.path)
+                .collect()
+        };
+        assert_eq!(paths("print"), ["/a/"]);
+        assert_eq!(paths("<Ctrl>Print"), ["/b/"]);
+        assert_eq!(paths("<Control><Shift>Print"), ["/c/"]);
+        assert!(paths("<Alt>Print").is_empty());
+    }
+
+    #[test]
+    fn taken_shortcuts_survive_the_backup_file() {
+        let taken = vec![shortcut(OTHER, "Print"), shortcut("/b/", "<Primary>Print")];
+        assert_eq!(read_backup(&write_backup(&taken)), taken);
+        assert!(read_backup("").is_empty());
+    }
 
     #[test]
     fn drops_only_the_rayshot_binding() {
