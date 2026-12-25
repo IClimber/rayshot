@@ -2268,9 +2268,8 @@ impl OverlayApp {
                 (v.width() > 0.5 && v.height() > 0.5).then_some((sel, v))
             });
 
-            if let Some((sel, vis)) = visible {
+            if let Some((_, vis)) = visible {
                 let s = egui::Rect::from_min_max(plain_to_screen(vis.min), plain_to_screen(vis.max));
-                let s_true = egui::Rect::from_min_max(plain_to_screen(sel.min), plain_to_screen(sel.max));
                 painter.rect_filled(
                     egui::Rect::from_min_max(
                         image_rect.min,
@@ -2303,35 +2302,6 @@ impl OverlayApp {
                     0,
                     dim,
                 );
-                chrome(painter, s_true);
-                if region.contains(sel.min) {
-                    let (_, _, cw, ch) = crop_box(sel, frame_dims.0, frame_dims.1);
-                    let label = size_label(cw, ch, zoom);
-                    let label = if sel_zoom > 1.0 {
-                        format!("{label} · {} %", (sel_zoom * 100.0).round())
-                    } else {
-                        label
-                    };
-                    let galley = painter.layout_no_wrap(
-                        label,
-                        egui::FontId::proportional(12.0),
-                        egui::Color32::WHITE,
-                    );
-                    let pad = egui::vec2(6.0, 3.0);
-                    let pill_size = galley.size() + 2.0 * pad;
-                    let pill_min = egui::pos2(
-                        s_true
-                            .left()
-                            .min(avail.right() - pill_size.x)
-                            .max(avail.left()),
-                        (s_true.top() - pill_size.y - 6.0)
-                            .min(avail.bottom() - pill_size.y)
-                            .max(avail.top()),
-                    );
-                    let pill = egui::Rect::from_min_size(pill_min, pill_size);
-                    painter.rect_filled(pill, 4, egui::Color32::from_black_alpha(190));
-                    painter.galley(pill_min + pad, galley, egui::Color32::WHITE);
-                }
             } else {
                 painter.rect_filled(image_rect, 0, dim);
             }
@@ -2402,7 +2372,38 @@ impl OverlayApp {
                 if let Some(c) = &committed {
                     paint_lensed(c);
                 }
-                chrome(painter, r);
+            }
+            if let Some((sel, _)) = visible {
+                let s_true = egui::Rect::from_min_max(plain_to_screen(sel.min), plain_to_screen(sel.max));
+                chrome(painter, s_true);
+                if region.contains(sel.min) {
+                    let (_, _, cw, ch) = crop_box(sel, frame_dims.0, frame_dims.1);
+                    let label = size_label(cw, ch, zoom);
+                    let label = if sel_zoom > 1.0 {
+                        format!("{label} · {} %", (sel_zoom * 100.0).round())
+                    } else {
+                        label
+                    };
+                    let galley = painter.layout_no_wrap(
+                        label,
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::WHITE,
+                    );
+                    let pad = egui::vec2(6.0, 3.0);
+                    let pill_size = galley.size() + 2.0 * pad;
+                    let pill_min = egui::pos2(
+                        s_true
+                            .left()
+                            .min(avail.right() - pill_size.x)
+                            .max(avail.left()),
+                        (s_true.top() - pill_size.y - 6.0)
+                            .min(avail.bottom() - pill_size.y)
+                            .max(avail.top()),
+                    );
+                    let pill = egui::Rect::from_min_size(pill_min, pill_size);
+                    painter.rect_filled(pill, 4, egui::Color32::from_black_alpha(190));
+                    painter.galley(pill_min + pad, galley, egui::Color32::WHITE);
+                }
             }
             if let Some(i) = selected.filter(|&i| tool == Tool::Select && Some(i) != editing_index)
             {

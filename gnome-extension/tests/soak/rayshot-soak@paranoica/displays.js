@@ -2,6 +2,7 @@ import Clutter from 'gi://Clutter';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -221,6 +222,21 @@ function readPng(then, fail) {
     });
 }
 
+function readScreen(then, fail) {
+    const stream = Gio.MemoryOutputStream.new_resizable();
+    const shooter = new Shell.Screenshot();
+    shooter.screenshot(false, stream, (_o, res) => {
+        try {
+            shooter.screenshot_finish(res);
+            stream.close(null);
+            const bytes = stream.steal_as_bytes();
+            then(GdkPixbuf.Pixbuf.new_from_stream(Gio.MemoryInputStream.new_from_bytes(bytes), null));
+        } catch (e) {
+            fail(`the screen cannot be read: ${e.message}`);
+        }
+    });
+}
+
 function pixel(pb, x, y) {
     const ix = Math.round(x);
     const iy = Math.round(y);
@@ -363,6 +379,8 @@ export class Displays {
                     this._blur({brush: false}, next);
                 else if (kind === 'blur-brush')
                     this._blur({brush: true}, next);
+                else if (kind === 'frame-on-top')
+                    this._frameOnTop(next);
                 else if (kind === 'lens-grip')
                     this._lensGrip(next);
                 else if (kind === 'text-lines')
@@ -1093,6 +1111,52 @@ export class Displays {
                 this._d._result(name, ok, `mark under the blur ${hex(hidden)}, mark next to it ${hex(kept)}`);
                 next();
             }, fail)), () => fail('enter did not copy')));
+        }, fail);
+    }
+
+    _frameOnTop(next) {
+        const name = 'the selection frame stays above what is drawn over it';
+        const r = this._r();
+        const fail = why => this._fail(name, why, next);
+        const {tap, move, press, release} = this._keyKit();
+        const [left, top, right, bottom] = [200, 200, 800, 500];
+        const bright = (pb, x) => {
+            const s = pb.get_width() / global.stage.width;
+            let n = 0;
+            for (let y = (top + 20) * s; y < (bottom - 20) * s; y++) {
+                for (let dx = -4 * s; dx <= 4 * s; dx++)
+                    n += pixel(pb, x * s + dx, y).every(c => c > 180) ? 1 : 0;
+            }
+            return n;
+        };
+        this._capture({x: 100, y: 100}, overlay => {
+            if (!this._select(overlay, [left, top, right, bottom], fail))
+                return;
+            sequence([SELECT_SETTLE_MS, () => {}], () => readScreen(clean => sequence([
+                () => tap(Clutter.KEY_x),
+                () => move({x: right, y: top + 10}),
+                press,
+                ...Array.from({length: 14}, (_, i) => () => move({x: right, y: top + 10 + 20 * (i + 1)})),
+                release,
+                () => tap(Clutter.KEY_b),
+                () => move({x: left + 40, y: top + 10}),
+                press,
+                () => move({x: left, y: top + 150}),
+                () => move({x: left - 40, y: bottom - 10}),
+                release,
+                () => move({x: (left + right) / 2, y: (top + bottom) / 2}),
+                SELECT_SETTLE_MS,
+                () => {},
+            ], () => readScreen(drawn => {
+                const seen = [right, left].map(x => [bright(clean, x), bright(drawn, x)]);
+                const ok = seen.every(([before, after]) => before > 100 && after >= before * 0.9);
+                tap(Clutter.KEY_Return);
+                waitFor(() => !r._busy, () => {
+                    this._d._result(name, ok, 'frame pixels before and after: ' +
+                        `pixelate ${seen[0].join(' → ')}, blur ${seen[1].join(' → ')}`);
+                    next();
+                }, () => fail('enter did not copy'));
+            }, fail)), fail));
         }, fail);
     }
 
